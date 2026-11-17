@@ -301,7 +301,7 @@ func newTemplateRouter(cfg templateRouterCfg) (*templateRouter, error) {
 	}
 	if router.dynamicConfigManager != nil {
 		log.V(0).Info("initializing dynamic config manager ... ")
-		router.dynamicConfigManager.Initialize(router, router.defaultCertificatePath)
+		router.dynamicConfigManager.Initialize(router)
 	}
 
 	return router, nil
@@ -935,7 +935,7 @@ func (r *templateRouter) dynamicallyUpdateRoute(backendKey ServiceAliasConfigKey
 // dynamicallyRemoveRoute attempts to dynamically remove a route.
 // Note: The config should have been synced at least once initially and
 // the caller needs to acquire a lock [and release it].
-func (r *templateRouter) dynamicallyRemoveRoute(backendKey ServiceAliasConfigKey, route *routev1.Route, cfg *ServiceAliasConfig) bool {
+func (r *templateRouter) dynamicallyRemoveRoute(backendKey ServiceAliasConfigKey, cfg *ServiceAliasConfig) bool {
 	if r.dynamicConfigManager == nil || !r.synced {
 		return false
 	}
@@ -950,7 +950,7 @@ func (r *templateRouter) dynamicallyRemoveRoute(backendKey ServiceAliasConfigKey
 		endpoints = append(endpoints, serviceEndpoints...)
 	}
 
-	if err := r.dynamicConfigManager.RemoveRoute(backendKey, route, endpoints); err != nil {
+	if err := r.dynamicConfigManager.RemoveRoute(backendKey, endpoints); err != nil {
 		log.Info("router will reload as the ConfigManager could not dynamically remove route backend", "backendKey", backendKey, "error", err)
 		return false
 	}
@@ -1239,12 +1239,16 @@ func (r *templateRouter) AddRoute(route *routev1.Route) {
 
 	r.updateEndpointTable(newConfig)
 
+	// Register both new and updated routes, so the dynamic config manager always has the current
+	// route configuration, e.g. to configure new backend servers, or to remove the route later.
+	if r.dynamicConfigManager != nil {
+		r.dynamicConfigManager.Register(backendKey, newConfig)
+	}
+
 	// configChanged stays false for new routes because they always need a reload.
 	var configChanged bool
 	if exists {
 		configChanged = r.dynamicallyUpdateRoute(backendKey, &existingConfig, newConfig)
-	} else if r.dynamicConfigManager != nil {
-		r.dynamicConfigManager.Register(backendKey, newConfig, route)
 	}
 
 	r.state[backendKey] = *newConfig
@@ -1271,7 +1275,7 @@ func (r *templateRouter) RemoveRoute(route *routev1.Route) {
 		return
 	}
 
-	configChanged := r.dynamicallyRemoveRoute(backendKey, route, &serviceAliasConfig)
+	configChanged := r.dynamicallyRemoveRoute(backendKey, &serviceAliasConfig)
 
 	for key := range serviceAliasConfig.ServiceUnits {
 		r.removeServiceAliasAssociation(key, backendKey)

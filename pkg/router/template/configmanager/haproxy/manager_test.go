@@ -339,7 +339,7 @@ error deleting server ep2: unexpected response from haproxy: some error setting 
 		t.Run(name, func(t *testing.T) {
 			client := &fakeClient{cmdCustomResp: test.cmdCustomResp}
 			cm, _, _ := newTestConfigManager(t, client, 0)
-			err := cm.RemoveRoute(testRouteID, &routev1.Route{}, test.endpoints)
+			err := cm.RemoveRoute(testRouteID, test.endpoints)
 			if test.expectedError == "" {
 				require.NoError(t, err)
 			} else {
@@ -348,9 +348,211 @@ error deleting server ep2: unexpected response from haproxy: some error setting 
 			require.Equal(t, test.expectedCmds, client.executedCmds)
 
 			// The route should be unregistered, even on failures.
-			require.EqualError(t, cm.RemoveRoute(testRouteID, &routev1.Route{}, nil), "route id service1 was not registered")
+			require.EqualError(t, cm.RemoveRoute(testRouteID, nil), "route id service1 was not registered")
 		})
 	}
+}
+
+// TestRemoveRouteMapEntries tests that removing a route removes its entries from the haproxy maps.
+func TestRemoveRouteMapEntries(t *testing.T) {
+	const (
+		host        = "www.example.com"
+		delMap      = "del map /var/lib/haproxy/conf/"
+		hostKey     = `^www\\.example\\.com\\.?(:[0-9]+)?(/.*)?$`
+		pathKey     = `^www\\.example\\.com\\.?(:[0-9]+)?/path(/.*)?$`
+		sniKey      = `^www\\.example\\.com$`
+		wildcardKey = `^[^\\.]*\\.example\\.com\\.?(:[0-9]+)?(/.*)?$`
+	)
+	testCases := map[string]struct {
+		cfg           templaterouter.ServiceAliasConfig
+		otherCfg      *templaterouter.ServiceAliasConfig // registered as route id "other"
+		endpoints     []templaterouter.Endpoint
+		cmdCustomResp map[int]string
+		expectedCmds  []string
+		expectedError string
+	}{
+		"no host": {},
+		"http": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host},
+			expectedCmds: []string{
+				delMap + "os_http_be.map " + hostKey,
+				delMap + "os_route_http_redirect.map " + hostKey,
+			},
+		},
+		"http with path": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host, Path: "/path"},
+			expectedCmds: []string{
+				delMap + "os_http_be.map " + pathKey,
+				delMap + "os_route_http_redirect.map " + pathKey,
+			},
+		},
+		"wildcard http": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host, IsWildcard: true},
+			expectedCmds: []string{
+				delMap + "os_http_be.map " + wildcardKey,
+				delMap + "os_route_http_redirect.map " + wildcardKey,
+			},
+		},
+		"edge": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host, TLSTermination: routev1.TLSTerminationEdge},
+			expectedCmds: []string{
+				delMap + "os_edge_reencrypt_be.map " + hostKey,
+				delMap + "os_route_http_redirect.map " + hostKey,
+			},
+		},
+		"edge allowing insecure": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host, TLSTermination: routev1.TLSTerminationEdge, InsecureEdgeTerminationPolicy: routev1.InsecureEdgeTerminationPolicyAllow},
+			expectedCmds: []string{
+				delMap + "os_http_be.map " + hostKey,
+				delMap + "os_edge_reencrypt_be.map " + hostKey,
+				delMap + "os_route_http_redirect.map " + hostKey,
+			},
+		},
+		"edge redirecting insecure": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host, TLSTermination: routev1.TLSTerminationEdge, InsecureEdgeTerminationPolicy: routev1.InsecureEdgeTerminationPolicyRedirect},
+			expectedCmds: []string{
+				delMap + "os_edge_reencrypt_be.map " + hostKey,
+				delMap + "os_route_http_redirect.map " + hostKey,
+			},
+		},
+		"reencrypt": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host, TLSTermination: routev1.TLSTerminationReencrypt},
+			expectedCmds: []string{
+				delMap + "os_edge_reencrypt_be.map " + hostKey,
+				delMap + "os_route_http_redirect.map " + hostKey,
+				delMap + "os_tcp_be.map " + hostKey,
+			},
+		},
+		"reencrypt with path": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host, Path: "/path", TLSTermination: routev1.TLSTerminationReencrypt},
+			expectedCmds: []string{
+				delMap + "os_edge_reencrypt_be.map " + pathKey,
+				delMap + "os_route_http_redirect.map " + pathKey,
+			},
+		},
+		"passthrough": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host, TLSTermination: routev1.TLSTerminationPassthrough},
+			expectedCmds: []string{
+				delMap + "os_route_http_redirect.map " + hostKey,
+				delMap + "os_tcp_be.map " + hostKey,
+				delMap + "os_sni_passthrough.map " + sniKey,
+			},
+		},
+		"key not found": {
+			cfg: templaterouter.ServiceAliasConfig{Host: host},
+			cmdCustomResp: map[int]string{
+				0: "Key not found.",
+			},
+			expectedCmds: []string{
+				delMap + "os_http_be.map " + hostKey,
+				delMap + "os_route_http_redirect.map " + hostKey,
+			},
+		},
+		"other route with another path": {
+			cfg:      templaterouter.ServiceAliasConfig{Host: host},
+			otherCfg: &templaterouter.ServiceAliasConfig{Host: host, Path: "/path"},
+			expectedCmds: []string{
+				delMap + "os_http_be.map " + hostKey,
+				delMap + "os_route_http_redirect.map " + hostKey,
+			},
+		},
+		"other route sharing the same keys": {
+			// paths "" and "/" have the same keys, removing them would remove the entries of both routes.
+			cfg:           templaterouter.ServiceAliasConfig{Host: host},
+			otherCfg:      &templaterouter.ServiceAliasConfig{Host: host, Path: "/"},
+			endpoints:     []templaterouter.Endpoint{{ID: "ep1"}},
+			expectedCmds:  nil,
+			expectedError: `error removing map entries for id service1: key ^www\.example\.com\.?(:[0-9]+)?(/.*)?$ of map os_http_be.map is shared with route id other`,
+		},
+		"servers are removed after the map entries": {
+			cfg:       templaterouter.ServiceAliasConfig{Host: host},
+			endpoints: []templaterouter.Endpoint{{ID: "ep1"}},
+			expectedCmds: []string{
+				delMap + "os_http_be.map " + hostKey,
+				delMap + "os_route_http_redirect.map " + hostKey,
+				"set server be_http:service1/ep1 state maint",
+				"del server be_http:service1/ep1",
+			},
+		},
+		"failing to remove from a map": {
+			cfg:       templaterouter.ServiceAliasConfig{Host: host},
+			endpoints: []templaterouter.Endpoint{{ID: "ep1"}}, // servers are not removed if the map entries are not
+			cmdCustomResp: map[int]string{
+				0: "Unknown map identifier.",
+			},
+			expectedCmds: []string{
+				delMap + "os_http_be.map " + hostKey,
+				delMap + "os_route_http_redirect.map " + hostKey,
+			},
+			expectedError: "error removing map entries for id service1: error removing entry from map os_http_be.map: unexpected response from haproxy: Unknown map identifier.",
+		},
+	}
+
+	for name, test := range testCases {
+		t.Run(name, func(t *testing.T) {
+			client := &fakeClient{cmdCustomResp: test.cmdCustomResp}
+			cm, _, _ := newTestConfigManager(t, client, 0)
+			cm.Register(testRouteID, &test.cfg)
+			if test.otherCfg != nil {
+				cm.Register("other", test.otherCfg)
+			}
+			err := cm.RemoveRoute(testRouteID, test.endpoints)
+			if test.expectedError == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, test.expectedError)
+			}
+			require.Equal(t, test.expectedCmds, client.executedCmds)
+
+			// The route should be unregistered, even on failures.
+			require.EqualError(t, cm.RemoveRoute(testRouteID, nil), "route id service1 was not registered")
+		})
+	}
+}
+
+// TestRemoveRouteDuringReload tests that a route removed during a reload is unregistered, although
+// it is not dynamically removed.
+func TestRemoveRouteDuringReload(t *testing.T) {
+	client := &fakeClient{}
+	cm, _, _ := newTestConfigManager(t, client, 0)
+	cm.Notify(templaterouter.RouterEventReloadStart)
+	require.EqualError(t, cm.RemoveRoute(testRouteID, nil), "Router reload in progress, cannot dynamically remove route id service1")
+	cm.Notify(templaterouter.RouterEventReloadEnd)
+	require.EqualError(t, cm.RemoveRoute(testRouteID, nil), "route id service1 was not registered")
+	require.Empty(t, client.executedCmds)
+}
+
+// TestReRegisterRoute tests that the configuration of a registered route is replaced when it is registered again.
+func TestReRegisterRoute(t *testing.T) {
+	ep1 := templaterouter.Endpoint{ID: "ep1", IP: "10.0.1.11", Port: "8080", Weight: 1}
+	const intervalAnnotation = "router.openshift.io/haproxy.health.check.interval"
+
+	t.Run("new servers use the current configuration", func(t *testing.T) {
+		client := &fakeClient{}
+		cm, _, _ := newTestConfigManager(t, client, 0)
+		cm.Register(testRouteID, &templaterouter.ServiceAliasConfig{Annotations: map[string]string{intervalAnnotation: "10s"}})
+		cm.Register(testRouteID, &templaterouter.ServiceAliasConfig{Annotations: map[string]string{intervalAnnotation: "20s"}})
+		require.NoError(t, cm.ReplaceRouteEndpoints(testRouteID, &templaterouter.ServiceUnit{}, nil, []templaterouter.Endpoint{ep1}, 2))
+		require.Equal(t, []string{
+			"add server be_http:service1/ep1 10.0.1.11:8080 weight 1 check inter 20s",
+			"set server be_http:service1/ep1 state ready",
+			"enable health be_http:service1/ep1",
+		}, client.executedCmds)
+	})
+
+	t.Run("route removal uses the current configuration", func(t *testing.T) {
+		client := &fakeClient{}
+		cm, _, _ := newTestConfigManager(t, client, 0)
+		cm.Register(testRouteID, &templaterouter.ServiceAliasConfig{Host: "old.example.com"})
+		cm.Register(testRouteID, &templaterouter.ServiceAliasConfig{Host: "new.example.com", TLSTermination: routev1.TLSTerminationEdge})
+		require.NoError(t, cm.RemoveRoute(testRouteID, []templaterouter.Endpoint{ep1}))
+		require.Equal(t, []string{
+			`del map /var/lib/haproxy/conf/os_edge_reencrypt_be.map ^new\\.example\\.com\\.?(:[0-9]+)?(/.*)?$`,
+			`del map /var/lib/haproxy/conf/os_route_http_redirect.map ^new\\.example\\.com\\.?(:[0-9]+)?(/.*)?$`,
+			"set server be_edge_http:service1/ep1 state maint",
+			"del server be_edge_http:service1/ep1",
+		}, client.executedCmds)
+	})
 }
 
 // fakeRouter is a template router that only records Commit() calls. Any
@@ -411,7 +613,7 @@ func TestCommitInterval(t *testing.T) {
 
 	type step func(t *testing.T, cm *haproxyConfigManager, timers *fakeTimers)
 	removeRoute := func(t *testing.T, cm *haproxyConfigManager, _ *fakeTimers) {
-		require.NoError(t, cm.RemoveRoute(testRouteID, &routev1.Route{}, []templaterouter.Endpoint{ep1}))
+		require.NoError(t, cm.RemoveRoute(testRouteID, []templaterouter.Endpoint{ep1}))
 	}
 	removeEndpoints := func(t *testing.T, cm *haproxyConfigManager, _ *fakeTimers) {
 		require.NoError(t, cm.RemoveRouteEndpoints(testRouteID, []templaterouter.Endpoint{ep1}))
@@ -489,7 +691,7 @@ func TestCommitInterval(t *testing.T) {
 }
 
 // testRouteID is the id of the route registered by newTestConfigManager(). Its
-// route has no TLS termination, so the haproxy backend is `be_http:service1`.
+// configuration has no TLS termination, so the haproxy backend is `be_http:service1`.
 const testRouteID = templaterouter.ServiceAliasConfigKey("service1")
 
 // newTestConfigManager returns a config manager that sends haproxy commands to client, with a
@@ -501,10 +703,10 @@ func newTestConfigManager(t *testing.T, client HAProxyClient, commitInterval tim
 	t.Cleanup(timers.Stop)
 
 	cm := NewHAProxyConfigManager(templaterouter.ConfigManagerOptions{CommitInterval: commitInterval})
-	cm.Initialize(router, "")
+	cm.Initialize(router)
 	cm.client = client
 	cm.afterFunc = timers.AfterFunc
-	cm.Register(testRouteID, &templaterouter.ServiceAliasConfig{}, &routev1.Route{})
+	cm.Register(testRouteID, &templaterouter.ServiceAliasConfig{})
 
 	return cm, router, timers
 }

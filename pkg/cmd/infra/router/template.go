@@ -764,12 +764,10 @@ func (o *TemplateRouterOptions) Run(stopCh <-chan struct{}) error {
 	var cfgManager templateplugin.ConfigManager
 	if o.UseHAProxyConfigManager {
 		cmopts := templateplugin.ConfigManagerOptions{
-			ConnectionInfo:        adminSocketURL.String(),
-			CommitInterval:        o.CommitInterval,
-			WildcardRoutesAllowed: o.AllowWildcardRoutes,
-			ExtendedValidation:    o.ExtendedValidation,
-			WorkingDir:            o.WorkingDir,
-			DefaultDestinationCA:  o.DefaultDestinationCAPath,
+			ConnectionInfo:       adminSocketURL.String(),
+			CommitInterval:       o.CommitInterval,
+			WorkingDir:           o.WorkingDir,
+			DefaultDestinationCA: o.DefaultDestinationCAPath,
 		}
 		cfgManager = haproxyconfigmanager.NewHAProxyConfigManager(cmopts)
 	}

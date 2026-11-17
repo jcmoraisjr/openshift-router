@@ -300,7 +300,7 @@ func isH2C(appProtocol string) bool {
 // apiType identifies a haproxy dynamic configuration API command, so its response can be properly validated.
 type apiType int
 
-// The haproxy dynamic configuration API commands sent by Backend.
+// The haproxy dynamic configuration API commands sent by Backend and HAProxyMap.
 const (
 	apiAddServer apiType = iota
 	apiDelServer
@@ -309,6 +309,7 @@ const (
 	apiSetServerHealth
 	apiSetServerWeight
 	apiSetServerState
+	apiDelMap
 )
 
 // execCommandOutput executes cmd and returns its response without leading and trailing white spaces.
@@ -323,7 +324,7 @@ func execCommandOutput(client HAProxyClient, cmd string) (string, error) {
 
 // execCommand executes cmd and validates its response according to api. An empty response is
 // always valid. Known failures are returned as errors wrapping ErrServerAlreadyExists,
-// ErrServerNotFound or ErrHealthCheckNotConfigured, so callers can handle them.
+// ErrServerNotFound, ErrMapKeyNotFound or ErrHealthCheckNotConfigured, so callers can handle them.
 func execCommand(client HAProxyClient, api apiType, cmd string) error {
 	response, err := execCommandOutput(client, cmd)
 	if len(response) == 0 || err != nil {
@@ -338,7 +339,7 @@ func execCommand(client HAProxyClient, api apiType, cmd string) error {
 		valid = response == "Server deleted."
 	case apiSetServerAddr:
 		valid = response == "nothing changed" || strings.HasPrefix(response, "IP changed from ") || strings.HasPrefix(response, "port changed from ") || strings.HasPrefix(response, "no need to change ")
-	case apiSetHealth, apiSetServerHealth, apiSetServerWeight, apiSetServerState:
+	case apiSetHealth, apiSetServerHealth, apiSetServerWeight, apiSetServerState, apiDelMap:
 		valid = false // any response from these api calls mean there is a failure
 	default:
 		// fail fast in case of a dev error
@@ -351,6 +352,9 @@ func execCommand(client HAProxyClient, api apiType, cmd string) error {
 		}
 		if strings.Contains(response, "No such server") {
 			return NewError(ErrServerNotFound, response)
+		}
+		if strings.Contains(response, "Key not found") {
+			return NewError(ErrMapKeyNotFound, response)
 		}
 		if strings.Contains(response, "Health check was not configured") {
 			return NewError(ErrHealthCheckNotConfigured, response)

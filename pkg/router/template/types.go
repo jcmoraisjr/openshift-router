@@ -183,12 +183,6 @@ type ConfigManagerOptions struct {
 	// underlying router via the configuration manager.
 	CommitInterval time.Duration
 
-	// WildcardRoutesAllowed indicates if wildcard routes are allowed.
-	WildcardRoutesAllowed bool
-
-	// ExtendedValidation indicates if extended route validation is enabled.
-	ExtendedValidation bool
-
 	// WorkingDir is the router's working directory containing configuration
 	// files, certificates, and other router-managed resources.
 	WorkingDir string
@@ -209,15 +203,16 @@ type ConfigManagerOptions struct {
 // requirement for a ConfigManager "provider".
 type ConfigManager interface {
 	// Initialize initializes the config manager.
-	Initialize(router RouterInterface, certPath string)
+	Initialize(router RouterInterface)
 
-	// Register registers an id to be associated with a route.
-	Register(id ServiceAliasConfigKey, backend *ServiceAliasConfig, route *routev1.Route)
+	// Register registers an id to be associated with a route configuration. It should be
+	// called on new and updated routes.
+	Register(id ServiceAliasConfigKey, backend *ServiceAliasConfig)
 
 	// RemoveRoute removes a route. endpoints are the route's endpoints from all of its
 	// service units, as found in ServiceAliasConfig.EndpointTable, whose backend servers
 	// should be removed.
-	RemoveRoute(id ServiceAliasConfigKey, route *routev1.Route, endpoints []Endpoint) error
+	RemoveRoute(id ServiceAliasConfigKey, endpoints []Endpoint) error
 
 	// ReplaceRouteEndpoints replaces a subset (the ones associated with
 	// a single service unit) of a route endpoints. activeEndpoints is the
@@ -231,8 +226,8 @@ type ConfigManager interface {
 
 	// Notify notifies a configuration manager of a router event.
 	// Currently the only ones that are received are on reload* events,
-	// which indicates whether or not the configuration manager should
-	// reset all the dynamically applied changes it is keeping track of.
+	// which indicate whether dynamic changes can be applied, and whether
+	// a pending commit is still needed.
 	Notify(event RouterEventType)
 }
 

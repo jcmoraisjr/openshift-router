@@ -636,16 +636,3 @@ func (c *fakeClient) Execute(cmd string) ([]byte, error) {
 
 	return []byte(response), nil
 }
-
-// Maps implements HAProxyClient, returning no maps.
-//
-// maps compatibility, remove along with https://redhat.atlassian.net/browse/NE-2644
-func (c *fakeClient) Maps() ([]*HAProxyMap, error) {
-	return nil, nil
-}
-
-// Reset implements HAProxyClient, there is nothing to be reset.
-//
-// maps compatibility, remove along with https://redhat.atlassian.net/browse/NE-2644
-func (c *fakeClient) Reset() {
-}

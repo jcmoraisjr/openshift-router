@@ -3,8 +3,6 @@ package haproxy
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path"
 	"reflect"
 	"slices"
 	"sync"
@@ -14,6 +12,7 @@ import (
 
 	templaterouter "github.com/openshift/router/pkg/router/template"
 	templateutil "github.com/openshift/router/pkg/router/template/util"
+	haproxyutil "github.com/openshift/router/pkg/router/template/util/haproxy"
 
 	logf "github.com/openshift/router/log"
 )
@@ -30,52 +29,14 @@ const (
 	haproxyConnectionTimeout = 30
 )
 
-// configEntryMap is a map containing name-value pairs representing the
-// config entries to add to an haproxy map.
-type configEntryMap map[string]templaterouter.ServiceAliasConfigKey
-
-// haproxyMapAssociation is a map of haproxy maps and their config entries for a backend.
-type haproxyMapAssociation map[string]configEntryMap
-
-// routeBackendEntry is the entry for a route and its associated backend.
-type routeBackendEntry struct {
-	// id is the route id.
-	id string
-
-	// backend is the route's configuration, used to build new haproxy backend servers.
-	backend *templaterouter.ServiceAliasConfig
-
-	// termination is the route termination.
-	termination routev1.TLSTerminationType
-
-	// wildcard indicates if the route is a wildcard route.
-	wildcard bool
-
-	// backendName is the name of the associated haproxy backend.
-	backendName templaterouter.ServiceAliasConfigKey
-
-	// mapAssociations is the associated set of haproxy maps and their
-	// config entries.
-	mapAssociations haproxyMapAssociation
-}
-
 // haproxyConfigManager is a template router config manager implementation
 // that supports changing haproxy configuration dynamically via the haproxy
 // dynamic configuration API.
 type haproxyConfigManager struct {
-	// connectionInfo specifies how to connect to haproxy.
-	connectionInfo string
-
 	// commitInterval controls how often we call commit to write out
 	// (to the actual config) all the changes made via the haproxy
 	// dynamic configuration API.
 	commitInterval time.Duration
-
-	// wildcardRoutesAllowed indicates if wildcard routes are allowed.
-	wildcardRoutesAllowed bool
-
-	// extendedValidation indicates if extended route validation is enabled.
-	extendedValidation bool
 
 	// router is the associated template router.
 	router templaterouter.RouterInterface
@@ -83,9 +44,6 @@ type haproxyConfigManager struct {
 	// workingDir is the router's working directory containing configuration
 	// files, certificates, and other router-managed resources.
 	workingDir string
-
-	// defaultCertificate is the default certificate bytes.
-	defaultCertificate string
 
 	// defaultDestinationCA is the path to the default CA certificate file used
 	// to verify backend server certificates for re-encrypt routes when no
@@ -98,8 +56,9 @@ type haproxyConfigManager struct {
 	// reloadInProgress indicates if a router reload is in progress.
 	reloadInProgress bool
 
-	// backendEntries is a map of route id to the route backend entry.
-	backendEntries map[templaterouter.ServiceAliasConfigKey]*routeBackendEntry
+	// routes are the configurations of the registered routes, by route id. They are used to build new
+	// haproxy backend servers, and to find the haproxy map entries of the routes.
+	routes map[templaterouter.ServiceAliasConfigKey]*templaterouter.ServiceAliasConfig
 
 	// lock is a mutex used to prevent concurrent config changes.
 	lock sync.Mutex
@@ -119,64 +78,43 @@ func NewHAProxyConfigManager(options templaterouter.ConfigManagerOptions) *hapro
 	log.V(4).Info("creating new manager", "manager", haproxyManagerName, "options", options)
 
 	return &haproxyConfigManager{
-		connectionInfo:        options.ConnectionInfo,
-		commitInterval:        options.CommitInterval,
-		wildcardRoutesAllowed: options.WildcardRoutesAllowed,
-		extendedValidation:    options.ExtendedValidation,
-		workingDir:            options.WorkingDir,
-		defaultCertificate:    "",
-		defaultDestinationCA:  options.DefaultDestinationCA,
+		commitInterval:       options.CommitInterval,
+		workingDir:           options.WorkingDir,
+		defaultDestinationCA: options.DefaultDestinationCA,
 
 		client:           client,
 		reloadInProgress: false,
-		backendEntries:   make(map[templaterouter.ServiceAliasConfigKey]*routeBackendEntry),
+		routes:           make(map[templaterouter.ServiceAliasConfigKey]*templaterouter.ServiceAliasConfig),
 		afterFunc:        time.AfterFunc,
 	}
 }
 
 // Initialize initializes the haproxy config manager.
-func (cm *haproxyConfigManager) Initialize(router templaterouter.RouterInterface, certPath string) {
-	certBytes := []byte{}
-	if len(certPath) > 0 {
-		if b, err := os.ReadFile(certPath); err != nil {
-			log.Error(err, "loading router default certificate", "certPath", certPath)
-		} else {
-			certBytes = b
-		}
-	}
-
+func (cm *haproxyConfigManager) Initialize(router templaterouter.RouterInterface) {
 	cm.lock.Lock()
 	cm.router = router
-	cm.defaultCertificate = string(certBytes)
 	cm.lock.Unlock()
 
 	log.V(2).Info("haproxy Config Manager router will flush out any dynamically configured changes within some interval of each other", "interval", cm.commitInterval.String())
 }
 
-// Register registers an id with an expected haproxy backend for a route.
-func (cm *haproxyConfigManager) Register(id templaterouter.ServiceAliasConfigKey, backend *templaterouter.ServiceAliasConfig, route *routev1.Route) {
-	wildcard := cm.wildcardRoutesAllowed && (route.Spec.WildcardPolicy == routev1.WildcardPolicySubdomain)
-	entry := &routeBackendEntry{
-		id:          string(id),
-		backend:     backend,
-		termination: routeTerminationType(route),
-		wildcard:    wildcard,
-		backendName: routeBackendName(id, route),
-	}
-
+// Register registers an id with an expected haproxy backend for a route. It should be called on new
+// and updated routes, so the config manager always has the current configuration of the route.
+func (cm *haproxyConfigManager) Register(id templaterouter.ServiceAliasConfigKey, backend *templaterouter.ServiceAliasConfig) {
 	cm.lock.Lock()
 	defer cm.lock.Unlock()
 
-	entry.BuildMapAssociations(route)
-	cm.backendEntries[id] = entry
+	cm.routes[id] = backend
 }
 
-// RemoveRoute removes a route.
-func (cm *haproxyConfigManager) RemoveRoute(id templaterouter.ServiceAliasConfigKey, route *routev1.Route, endpoints []templaterouter.Endpoint) error {
+// RemoveRoute removes a route. Its entries are removed from the haproxy maps first, so requests no longer
+// reach its backend, and then its backend servers are removed, so they stop wasting resources, e.g. health
+// checks, until the backend is removed on the reload scheduled here. Backend servers having connections
+// are kept in maintenance mode, so in-flight requests and established connections are not interrupted.
+// If removing the map entries fails, the error is returned and the backend servers are not touched: the
+// router reloads, which removes the whole backend anyway.
+func (cm *haproxyConfigManager) RemoveRoute(id templaterouter.ServiceAliasConfigKey, endpoints []templaterouter.Endpoint) error {
 	log.V(4).Info("removing route", "id", id)
-	if cm.isReloading() {
-		return fmt.Errorf("Router reload in progress, cannot dynamically remove route id %s", id)
-	}
 
 	cm.lock.Lock()
 	defer func() {
@@ -184,41 +122,37 @@ func (cm *haproxyConfigManager) RemoveRoute(id templaterouter.ServiceAliasConfig
 		cm.scheduleRouterReload()
 	}()
 
-	entry, ok := cm.backendEntries[id]
+	cfg, ok := cm.routes[id]
 	if !ok {
 		// Not registered - return error back.
 		return fmt.Errorf("route id %s was not registered", id)
 	}
+	// Unregistering even if the route cannot be dynamically removed, the router reloads in such case.
+	delete(cm.routes, id)
 
-	backendName := entry.backendName
-	log.V(4).Info("removing backend", "id", id, "backend", backendName)
-
-	// Remove the associated haproxy map entries.
-	if err := cm.removeMapAssociations(entry.mapAssociations); err != nil {
-		log.V(0).Info("continuing despite errors removing backend map associations", "backend", backendName, "error", err)
+	if cm.reloadInProgress {
+		return fmt.Errorf("Router reload in progress, cannot dynamically remove route id %s", id)
 	}
 
-	// Delete entry for route id to backend info.
-	delete(cm.backendEntries, id)
+	backendName := routeBackendName(id, cfg)
+	log.V(4).Info("removing map entries", "id", id, "backend", backendName)
+	if err := cm.removeMapEntries(id, cfg); err != nil {
+		return fmt.Errorf("error removing map entries for id %s: %w", id, err)
+	}
 
-	// Finally, delete all the servers. Removing the map entries above already stops new requests from
-	// reaching this backend, but map removal failures are only logged, so putting the servers in
-	// maintenance mode, which is a pre-requisite to delete them, is the fallback in such case.
 	// Note that endpoints come from the router's view of the route, which can drift from the servers
 	// actually configured in haproxy: servers missing in haproxy are reported as removed by DeleteServer,
 	// and servers missing in endpoints, e.g. ones left in maintenance mode by a former failed deletion,
-	// are not touched here. The latter does not receive new requests, and the reload scheduled below
+	// are not touched here. The latter does not receive new requests, and the reload scheduled here
 	// removes them.
-	backend := newBackend(cm.client, backendName)
-
 	log.V(4).Info("deleting all servers for backend", "backend", backendName)
+	backend := newBackend(cm.client, backendName)
 	var errs []error
 	for _, ep := range endpoints {
 		if _, err := backend.DeleteServer(ep); err != nil {
 			errs = append(errs, fmt.Errorf("error deleting server %s: %w", ep.ID, err))
 		}
 	}
-
 	return errors.Join(errs...)
 }
 
@@ -239,13 +173,13 @@ func (cm *haproxyConfigManager) ReplaceRouteEndpoints(id templaterouter.ServiceA
 		}
 	}()
 
-	entry, ok := cm.backendEntries[id]
+	cfg, ok := cm.routes[id]
 	if !ok {
 		// Not registered - return error back.
 		return fmt.Errorf("route id %s was not registered", id)
 	}
 
-	backend := newBackend(cm.client, entry.backendName)
+	backend := newBackend(cm.client, routeBackendName(id, cfg))
 
 	// Endpoint IDs are unique in both lists, duplicates are filtered out when endpoints are built by the router plugin.
 	type epPair struct{ oldEP, newEP templaterouter.Endpoint }
@@ -294,7 +228,7 @@ func (cm *haproxyConfigManager) ReplaceRouteEndpoints(id templaterouter.ServiceA
 	// process has a more accurate configuration in case it lives longer due to persistent connections.
 	var errs []error
 	for _, ep := range addedEndpoints {
-		if err := backend.AddServer(entry.backend, svc, ep, cm.workingDir, cm.defaultDestinationCA); err != nil {
+		if err := backend.AddServer(cfg, svc, ep, cm.workingDir, cm.defaultDestinationCA); err != nil {
 			errs = append(errs, fmt.Errorf("error adding backend server %s: %w", ep.ID, err))
 		}
 	}
@@ -302,7 +236,7 @@ func (cm *haproxyConfigManager) ReplaceRouteEndpoints(id templaterouter.ServiceA
 	for _, epPair := range modifiedEndpoints {
 		oldEP := epPair.oldEP
 		newEP := epPair.newEP
-		if added, err := backend.UpdateServer(entry.backend, svc, oldEP, newEP, entry.termination == routev1.TLSTerminationPassthrough, cm.workingDir, cm.defaultDestinationCA); err != nil {
+		if added, err := backend.UpdateServer(cfg, svc, oldEP, newEP, cfg.TLSTermination == routev1.TLSTerminationPassthrough, cm.workingDir, cm.defaultDestinationCA); err != nil {
 			errs = append(errs, fmt.Errorf("error updating backend server %s: %w", newEP.ID, err))
 		} else if added {
 			addedFromUpdate = append(addedFromUpdate, newEP)
@@ -336,7 +270,7 @@ func (cm *haproxyConfigManager) ReplaceRouteEndpoints(id templaterouter.ServiceA
 				err := backend.EnableHealthCheck(ep)
 				if errors.Is(err, ErrHealthCheckNotConfigured) {
 					// Health check not configured on this server. Replace it dynamically to reconfigure with health check.
-					err = backend.ReplaceServer(entry.backend, svc, ep, ep, cm.workingDir, cm.defaultDestinationCA)
+					err = backend.ReplaceServer(cfg, svc, ep, ep, cm.workingDir, cm.defaultDestinationCA)
 					if err == nil {
 						// Server replaced successfully, mark to enable health check later.
 						newEPs = append(newEPs, ep)
@@ -383,14 +317,13 @@ func (cm *haproxyConfigManager) RemoveRouteEndpoints(id templaterouter.ServiceAl
 		cm.scheduleRouterReload()
 	}()
 
-	entry, ok := cm.backendEntries[id]
+	cfg, ok := cm.routes[id]
 	if !ok {
 		// Not registered - return error back.
 		return fmt.Errorf("route id %s was not registered", id)
 	}
 
-	backendName := entry.backendName
-	backend := newBackend(cm.client, backendName)
+	backend := newBackend(cm.client, routeBackendName(id, cfg))
 
 	var errs []error
 	for _, ep := range endpoints {
@@ -418,7 +351,11 @@ func (cm *haproxyConfigManager) Notify(event templaterouter.RouterEventType) {
 		cm.reloadInProgress = false
 	case templaterouter.RouterEventReloadEnd:
 		cm.reloadInProgress = false
-		cm.reset()
+		// The reload has already written all the pending changes, so a pending commit is not needed anymore.
+		if cm.commitTimer != nil {
+			cm.commitTimer.Stop()
+			cm.commitTimer = nil
+		}
 	}
 }
 
@@ -450,127 +387,49 @@ func (cm *haproxyConfigManager) isReloading() bool {
 	return cm.reloadInProgress
 }
 
-// processMapAssociations processes all the map associations for a backend.
-func (cm *haproxyConfigManager) processMapAssociations(associations haproxyMapAssociation, add bool) error {
-	log.V(4).Info("processing map associations", "associations", associations)
-
-	haproxyMaps, err := cm.client.Maps()
-	if err != nil {
-		return err
-	}
-
-	for _, ham := range haproxyMaps {
-		name := path.Base(ham.Name())
-		if entries, ok := associations[name]; ok {
-			log.V(4).Info("applying to map", "name", name, "entries", entries)
-			if err := ham.SyncEntries(entries, add); err != nil {
-				return err
+// removeMapEntries removes the entries of the route from the haproxy maps. The map entries are generated
+// using the same code used by the template, so they match the ones added by the router on reloads. The
+// route should already be unregistered. An error is returned without changing any map if another route
+// has an entry with the same key, since removing a key removes all the entries having it.
+func (cm *haproxyConfigManager) removeMapEntries(id templaterouter.ServiceAliasConfigKey, cfg *templaterouter.ServiceAliasConfig) error {
+	type mapEntry struct{ name, key string }
+	var entries []mapEntry
+	for _, name := range dynamicMaps {
+		if entry := generateMapEntry(name, id, cfg); entry != nil {
+			if otherID, found := cm.findMapKey(name, entry.Key); found {
+				return fmt.Errorf("key %s of map %s is shared with route id %s", entry.Key, name, otherID)
 			}
+			entries = append(entries, mapEntry{name: name, key: entry.Key})
 		}
 	}
 
-	return nil
-}
-
-// addMapAssociations adds all the map associations for a backend.
-func (cm *haproxyConfigManager) addMapAssociations(m haproxyMapAssociation) error {
-	return cm.processMapAssociations(m, true)
-}
-
-// removeMapAssociations removes all the map associations for a backend.
-func (cm *haproxyConfigManager) removeMapAssociations(m haproxyMapAssociation) error {
-	return cm.processMapAssociations(m, false)
-}
-
-// reset resets the haproxy dynamic configuration manager to a pristine state.
-func (cm *haproxyConfigManager) reset() {
-	if cm.commitTimer != nil {
-		commitTimer := cm.commitTimer
-		defer func() {
-			commitTimer.Stop()
-		}()
-
-		cm.commitTimer = nil
-	}
-
-	// Reset the client - clear its caches.
-	cm.client.Reset()
-}
-
-// BuildMapAssociations builds the associations to haproxy maps for a route.
-func (entry *routeBackendEntry) BuildMapAssociations(route *routev1.Route) {
-	termination := routeTerminationType(route)
-	policy := routev1.InsecureEdgeTerminationPolicyNone
-	if route.Spec.TLS != nil {
-		policy = route.Spec.TLS.InsecureEdgeTerminationPolicy
-	}
-
-	entry.mapAssociations = make(haproxyMapAssociation)
-	associate := func(name, k string, v templaterouter.ServiceAliasConfigKey) {
-		m, ok := entry.mapAssociations[name]
-		if !ok {
-			m = make(configEntryMap)
-		}
-
-		m[k] = v
-		entry.mapAssociations[name] = m
-	}
-
-	hostspec := route.Spec.Host
-	pathspec := route.Spec.Path
-	if len(hostspec) == 0 {
-		return
-	}
-
-	name := entry.backendName
-
-	// Do the path specific regular expression usage first.
-	pathRE := templateutil.GenerateRouteRegexp(hostspec, pathspec, entry.wildcard)
-	if policy == routev1.InsecureEdgeTerminationPolicyRedirect {
-		associate("os_route_http_redirect.map", pathRE, name)
-	}
-	switch termination {
-	case routev1.TLSTerminationType(""):
-		associate("os_http_be.map", pathRE, name)
-
-	case routev1.TLSTerminationEdge:
-		associate("os_edge_reencrypt_be.map", pathRE, name)
-		if policy == routev1.InsecureEdgeTerminationPolicyAllow {
-			associate("os_http_be.map", pathRE, name)
-		}
-
-	case routev1.TLSTerminationReencrypt:
-		associate("os_edge_reencrypt_be.map", pathRE, name)
-		if policy == routev1.InsecureEdgeTerminationPolicyAllow {
-			associate("os_http_be.map", pathRE, name)
+	var errs []error
+	for _, entry := range entries {
+		if err := newMap(cm.client, entry.name).DeleteEntry(entry.key); err != nil {
+			errs = append(errs, fmt.Errorf("error removing entry from map %s: %w", entry.name, err))
 		}
 	}
+	return errors.Join(errs...)
+}
 
-	// And then handle the host specific regular expression usage.
-	hostRE := templateutil.GenerateRouteRegexp(hostspec, "", entry.wildcard)
-	switch termination {
-	case routev1.TLSTerminationReencrypt:
-		associate("os_tcp_be.map", hostRE, name)
-
-	case routev1.TLSTerminationPassthrough:
-		associate("os_tcp_be.map", hostRE, name)
-		associate("os_sni_passthrough.map", hostRE, "1")
+// findMapKey returns the id of a registered route having an entry with the provided key in the named map.
+// For example, routes with the same host and the paths "" and "/" have the same keys.
+func (cm *haproxyConfigManager) findMapKey(name, key string) (templaterouter.ServiceAliasConfigKey, bool) {
+	for id, cfg := range cm.routes {
+		if entry := generateMapEntry(name, id, cfg); entry != nil && entry.Key == key {
+			return id, true
+		}
 	}
+	return "", false
+}
+
+// generateMapEntry returns the entry of a route in the named map, or nil if the route has no entry in it.
+func generateMapEntry(name string, id templaterouter.ServiceAliasConfigKey, cfg *templaterouter.ServiceAliasConfig) *haproxyutil.HAProxyMapEntry {
+	return haproxyutil.GenerateMapEntry(name, templaterouter.HAProxyBackendConfig(string(id), cfg, false))
 }
 
 // routeBackendName returns the haproxy backend name for a route.
-func routeBackendName(id templaterouter.ServiceAliasConfigKey, route *routev1.Route) templaterouter.ServiceAliasConfigKey {
-	termination := routeTerminationType(route)
-	prefix := templateutil.GenerateBackendNamePrefix(termination)
+func routeBackendName(id templaterouter.ServiceAliasConfigKey, cfg *templaterouter.ServiceAliasConfig) templaterouter.ServiceAliasConfigKey {
+	prefix := templateutil.GenerateBackendNamePrefix(cfg.TLSTermination)
 	return templaterouter.ServiceAliasConfigKey(fmt.Sprintf("%s:%s", prefix, string(id)))
-}
-
-// routeTerminationType returns a termination type for a route.
-func routeTerminationType(route *routev1.Route) routev1.TLSTerminationType {
-	termination := routev1.TLSTerminationType("")
-	if route.Spec.TLS != nil {
-		termination = route.Spec.TLS.Termination
-	}
-
-	return termination
 }

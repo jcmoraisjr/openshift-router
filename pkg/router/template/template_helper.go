@@ -178,8 +178,9 @@ func endpointsForAlias(alias ServiceAliasConfig, svc ServiceUnit) []Endpoint {
 	return endpoints
 }
 
-// backendConfig returns a haproxy backend config for a given service alias.
-func backendConfig(name string, cfg ServiceAliasConfig, hascert bool) *haproxyutil.BackendConfig {
+// HAProxyBackendConfig returns a haproxy backend config for a given service alias. It is used to generate
+// the haproxy map entries, both by the template and by the dynamic config manager.
+func HAProxyBackendConfig(name string, cfg *ServiceAliasConfig, hascert bool) *haproxyutil.BackendConfig {
 	return &haproxyutil.BackendConfig{
 		Name:           name,
 		Host:           cfg.Host,
@@ -205,7 +206,7 @@ func generateHAProxyCertConfigMap(td templateData) []string {
 			hascert = ok && len(cert.Contents) > 0
 		}
 
-		backendConfig := backendConfig(string(k), cfg, hascert)
+		backendConfig := HAProxyBackendConfig(string(k), &cfg, hascert)
 		if entry := haproxyutil.GenerateMapEntry(certConfigMap, backendConfig); entry != nil {
 			fqCertPath := path.Join(td.WorkingDir, certDir, entry.Key)
 			if td.DisableHTTP2 || td.CertificateIndex[cert.Contents] > 1 {
@@ -299,7 +300,7 @@ func generateHAProxyMap(name string, td templateData) []string {
 
 	lines := make([]string, 0)
 	for k, cfg := range td.State {
-		backendConfig := backendConfig(string(k), cfg, false)
+		backendConfig := HAProxyBackendConfig(string(k), &cfg, false)
 		if entry := haproxyutil.GenerateMapEntry(name, backendConfig); entry != nil {
 			lines = append(lines, fmt.Sprintf("%s %s", entry.Key, entry.Value))
 		}

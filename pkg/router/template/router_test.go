@@ -679,8 +679,10 @@ func TestRemoveRoute(t *testing.T) {
 	}
 }
 
-// fakeConfigManager is a ConfigManager that records the endpoints sent to RemoveRoute and ReplaceRouteEndpoints.
+// fakeConfigManager is a ConfigManager that records the registered configurations and the endpoints
+// sent to RemoveRoute and ReplaceRouteEndpoints.
 type fakeConfigManager struct {
+	registered        []*ServiceAliasConfig
 	removedEndpoints  []Endpoint
 	replacedEndpoints []fakeReplacedEndpoints
 }
@@ -692,13 +694,15 @@ type fakeReplacedEndpoints struct {
 }
 
 // Initialize implements ConfigManager.
-func (cm *fakeConfigManager) Initialize(RouterInterface, string) {}
+func (cm *fakeConfigManager) Initialize(RouterInterface) {}
 
-// Register implements ConfigManager.
-func (cm *fakeConfigManager) Register(ServiceAliasConfigKey, *ServiceAliasConfig, *routev1.Route) {}
+// Register implements ConfigManager, recording the registered configurations.
+func (cm *fakeConfigManager) Register(_ ServiceAliasConfigKey, cfg *ServiceAliasConfig) {
+	cm.registered = append(cm.registered, cfg)
+}
 
 // RemoveRoute implements ConfigManager, recording the endpoints that should be removed.
-func (cm *fakeConfigManager) RemoveRoute(_ ServiceAliasConfigKey, _ *routev1.Route, endpoints []Endpoint) error {
+func (cm *fakeConfigManager) RemoveRoute(_ ServiceAliasConfigKey, endpoints []Endpoint) error {
 	cm.removedEndpoints = append(cm.removedEndpoints, endpoints...)
 	return nil
 }
@@ -967,6 +971,35 @@ func TestEndpointTableZeroWeight(t *testing.T) {
 		require.Empty(t, replaced[svc2Key].oldEndpoints)
 		require.Empty(t, replaced[svc2Key].newEndpoints)
 	})
+}
+
+// TestRegisterRoute tests that new and updated routes are registered in the dynamic config manager,
+// so it always has the current route configuration.
+func TestRegisterRoute(t *testing.T) {
+	cm := &fakeConfigManager{}
+	router := NewFakeTemplateRouter()
+	router.dynamicConfigManager = cm
+	router.synced = true
+	route := &routev1.Route{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "route1"},
+		Spec: routev1.RouteSpec{
+			Host: "route1.example.com",
+			To:   routev1.RouteTargetReference{Name: "svc1"},
+		},
+	}
+
+	router.AddRoute(route)
+	require.Len(t, cm.registered, 1)
+	require.Equal(t, "route1.example.com", cm.registered[0].Host)
+
+	// unchanged routes are not registered again
+	router.AddRoute(route)
+	require.Len(t, cm.registered, 1)
+
+	route.Spec.Host = "route1-updated.example.com"
+	router.AddRoute(route)
+	require.Len(t, cm.registered, 2)
+	require.Equal(t, "route1-updated.example.com", cm.registered[1].Host)
 }
 
 func TestShouldWriteCertificates(t *testing.T) {

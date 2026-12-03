@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -685,6 +687,8 @@ type fakeConfigManager struct {
 	registered        []*ServiceAliasConfig
 	removedEndpoints  []Endpoint
 	replacedEndpoints []fakeReplacedEndpoints
+	certs             map[string]string
+	certificateErr    error
 }
 
 // fakeReplacedEndpoints are the arguments of a ReplaceRouteEndpoints call.
@@ -715,6 +719,18 @@ func (cm *fakeConfigManager) ReplaceRouteEndpoints(_ ServiceAliasConfigKey, svc 
 
 // RemoveRouteEndpoints implements ConfigManager.
 func (cm *fakeConfigManager) RemoveRouteEndpoints(ServiceAliasConfigKey, []Endpoint) error {
+	return nil
+}
+
+// ReplaceCertificate implements ConfigManager, recording the replaced certificates.
+func (cm *fakeConfigManager) ReplaceCertificate(path string, pem []byte) error {
+	if cm.certificateErr != nil {
+		return cm.certificateErr
+	}
+	if cm.certs == nil {
+		cm.certs = make(map[string]string)
+	}
+	cm.certs[path] = string(pem)
 	return nil
 }
 
@@ -802,6 +818,243 @@ func TestDynamicallyRemoveRouteEndpoints(t *testing.T) {
 				removedIDs = append(removedIDs, ep.ID)
 			}
 			require.ElementsMatch(t, tc.expectedIDs, removedIDs)
+		})
+	}
+}
+
+func TestDynamicallyReplaceCertificates(t *testing.T) {
+	newCertRoute := func(name string, termination routev1.TLSTerminationType, cert, key, destCA string) *routev1.Route {
+		route := &routev1.Route{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name},
+			Spec: routev1.RouteSpec{
+				Host: name + ".example.com",
+				To:   routev1.RouteTargetReference{Name: "svc"},
+				TLS: &routev1.TLSConfig{
+					Termination: termination,
+					Certificate: cert,
+					Key:         key,
+				},
+			},
+		}
+		if termination == routev1.TLSTerminationReencrypt {
+			route.Spec.TLS.DestinationCACertificate = destCA
+		}
+		return route
+	}
+
+	edgeRoute := newCertRoute("edge", routev1.TLSTerminationEdge, "cert-1", "key-1", "")
+	reencryptRoute := newCertRoute("reencrypt", routev1.TLSTerminationReencrypt, "cert-1", "key-1", "destca-1")
+
+	testCases := []struct {
+		name        string
+		route       *routev1.Route
+		otherRoutes []*routev1.Route
+		update      func(route *routev1.Route)
+		pending     bool
+		noDCM       bool
+		notSynced   bool
+		dcmErr      error
+		expDynamic  bool
+		expCerts    map[string]string
+		expServices []ServiceUnitKey
+	}{
+		{
+			name:  "edge certificate rotation",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+				route.Spec.TLS.Key = "key-2"
+			},
+			expDynamic: true,
+			expCerts:   map[string]string{"router/certs/ns:edge.pem": "key-2\ncert-2"},
+		},
+		{
+			name:  "edge CA chain change",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.CACertificate = "chain-2"
+			},
+			expDynamic: true,
+			expCerts:   map[string]string{"router/certs/ns:edge.pem": "key-1\ncert-1\nchain-2"},
+		},
+		{
+			name:  "reencrypt certificate rotation",
+			route: reencryptRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+			},
+			expDynamic: true,
+			expCerts:   map[string]string{"router/certs/ns:reencrypt.pem": "key-1\ncert-2"},
+		},
+		{
+			name:  "reencrypt destination CA rotation needs reload",
+			route: reencryptRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.DestinationCACertificate = "destca-2"
+			},
+		},
+		{
+			name:  "reencrypt certificate and destination CA rotation needs reload",
+			route: reencryptRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+				route.Spec.TLS.DestinationCACertificate = "destca-2"
+			},
+		},
+		{
+			name:  "reencrypt destination CA removal needs reload",
+			route: reencryptRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.DestinationCACertificate = ""
+			},
+		},
+		{
+			name:  "edge destination CA change needs reload",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.DestinationCACertificate = "destca-2"
+			},
+		},
+		{
+			name:  "certificate change along with path needs reload",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+				route.Spec.Path = "/app"
+			},
+		},
+		{
+			name:  "certificate removal needs reload",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = ""
+				route.Spec.TLS.Key = ""
+			},
+		},
+		{
+			name:        "certificate becoming shared changes ALPN and needs reload",
+			route:       edgeRoute,
+			otherRoutes: []*routev1.Route{newCertRoute("other", routev1.TLSTerminationEdge, "cert-shared", "key-shared", "")},
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-shared"
+			},
+		},
+		{
+			name:        "certificate no longer shared changes ALPN and needs reload",
+			route:       newCertRoute("edge", routev1.TLSTerminationEdge, "cert-shared", "key-1", ""),
+			otherRoutes: []*routev1.Route{newCertRoute("other", routev1.TLSTerminationEdge, "cert-shared", "key-shared", "")},
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+			},
+		},
+		{
+			name:  "certificate rotation along with target service change",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+				route.Spec.AlternateBackends = []routev1.RouteTargetReference{{Kind: "Service", Name: "svc2"}}
+			},
+			expDynamic:  true,
+			expCerts:    map[string]string{"router/certs/ns:edge.pem": "key-1\ncert-2"},
+			expServices: []ServiceUnitKey{"ns/svc", "ns/svc2"},
+		},
+		{
+			name:  "pending reload applies the change",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+			},
+			pending: true,
+		},
+		{
+			name:  "router not synced needs reload",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+			},
+			notSynced: true,
+		},
+		{
+			name:  "without dynamic config manager needs reload",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+			},
+			noDCM: true,
+		},
+		{
+			name:  "dynamic config manager failure falls back to reload",
+			route: edgeRoute,
+			update: func(route *routev1.Route) {
+				route.Spec.TLS.Certificate = "cert-2"
+			},
+			dcmErr: fmt.Errorf("commit failed"),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			router := NewFakeTemplateRouter()
+			dcm := &fakeConfigManager{}
+			dcm.certificateErr = tc.dcmErr
+
+			for _, route := range append(tc.otherRoutes, tc.route) {
+				router.AddRoute(route)
+			}
+			// simulates a sync and a reload: nothing pending
+			if !tc.noDCM {
+				router.dynamicConfigManager = dcm
+			}
+			router.synced = !tc.notSynced
+			router.stateChanged = false
+			router.dynamicallyConfigured = !tc.pending
+
+			updatedRoute := tc.route.DeepCopy()
+			tc.update(updatedRoute)
+			router.AddRoute(updatedRoute)
+
+			backendKey := routeKey(updatedRoute)
+			cfg := router.state[backendKey]
+			expCfg := router.createServiceAliasConfig(updatedRoute, backendKey)
+			if !configsAreEqual(&cfg, expCfg) {
+				t.Errorf("route state was not updated, got certificates: %+v", cfg.Certificates)
+			}
+
+			// Commit() reloads if the state changed and it was not dynamically configured.
+			if !router.stateChanged {
+				t.Errorf("expected state changed")
+			}
+			if dynamic := router.dynamicallyConfigured; dynamic != tc.expDynamic {
+				t.Errorf("expected dynamic=%v, got %v", tc.expDynamic, dynamic)
+			}
+			if !tc.noDCM && !tc.notSynced {
+				// the update is registered, whether it is applied dynamically or not
+				if n := len(dcm.registered); n == 0 || !configsAreEqual(dcm.registered[n-1], expCfg) {
+					t.Errorf("expected the updated route to be registered")
+				}
+			}
+			if tc.expServices != nil {
+				var services []ServiceUnitKey
+				for _, replaced := range dcm.replacedEndpoints {
+					services = append(services, replaced.service)
+				}
+				slices.Sort(services)
+				if !slices.Equal(services, tc.expServices) {
+					t.Errorf("expected endpoints replaced for services %v, got %v", tc.expServices, services)
+				}
+			}
+			if !tc.expDynamic && tc.dcmErr == nil && len(dcm.certs) > 0 {
+				t.Errorf("expected no dynamic update, got certs=%v", dcm.certs)
+			}
+			if len(tc.expCerts) == len(dcm.certs) {
+				for path, content := range tc.expCerts {
+					if strings.TrimSpace(dcm.certs[path]) != content {
+						t.Errorf("expected certs %s with content %q, got %q", path, content, dcm.certs[path])
+					}
+				}
+			} else {
+				t.Errorf("expected certs %v, got %v", tc.expCerts, dcm.certs)
+			}
 		})
 	}
 }

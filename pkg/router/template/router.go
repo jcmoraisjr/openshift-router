@@ -597,22 +597,13 @@ func (r *templateRouter) commitAndReload() error {
 // writeConfig writes the config to disk
 // Must be called while holding r.lock
 func (r *templateRouter) writeConfig() error {
-	certificateIndex := map[string]int{}
-	certificateIndex[r.defaultCertificate] = 1
+	certificateIndex := r.buildCertificateIndex()
 
 	//write out any certificate files that don't exist
 	for k, cfg := range r.state {
 		cfg := cfg // avoid implicit memory aliasing (gosec G601)
 		if err := r.writeCertificates(&cfg); err != nil {
 			return fmt.Errorf("error writing certificates for %s: %v", k, err)
-		}
-
-		// Keep track of duplicate certificates.
-		if len(cfg.Certificates) > 0 {
-			certKey := generateCertKey(&cfg)
-			if cert, ok := cfg.Certificates[certKey]; ok {
-				certificateIndex[cert.Contents]++
-			}
 		}
 
 		// calculate the server weight for the endpoints in each service
@@ -681,6 +672,24 @@ func (r *templateRouter) writeConfig() error {
 	}
 
 	return nil
+}
+
+// buildCertificateIndex counts how many times each certificate content is in
+// use, the default certificate included. Duplicated certificates are configured
+// without HTTP/2, see generateHAProxyCertConfigMap().
+// Must be called while holding r.lock
+func (r *templateRouter) buildCertificateIndex() map[string]int {
+	certificateIndex := map[string]int{}
+	certificateIndex[r.defaultCertificate] = 1
+	for _, cfg := range r.state {
+		if len(cfg.Certificates) > 0 {
+			certKey := generateCertKey(&cfg)
+			if cert, ok := cfg.Certificates[certKey]; ok {
+				certificateIndex[cert.Contents]++
+			}
+		}
+	}
+	return certificateIndex
 }
 
 // writeCertificates attempts to write certificates only if the cfg requires it see shouldWriteCerts
@@ -894,10 +903,16 @@ func (r *templateRouter) dynamicallyUpdateRoute(backendKey ServiceAliasConfigKey
 	newConfigCopy.PreferPort = oldConfig.PreferPort
 	newConfigCopy.VerifyServiceHostname = oldConfig.VerifyServiceHostname
 	newConfigCopy.ServiceUnits = oldConfig.ServiceUnits
+	newConfigCopy.Certificates = oldConfig.Certificates
 
 	if !configsAreEqual(oldConfig, &newConfigCopy) {
-		// TODO need to take hostname+path maps and certificate changes into account when adding dynamic update from them
-		log.Info("router will reload due to changes outside target services", "backendKey", backendKey)
+		// TODO need to take hostname+path maps into account when adding dynamic update from them
+		log.Info("router will reload due to changes outside target services and certificates", "backendKey", backendKey)
+		return false
+	}
+
+	// Certificates go first, since most of the unsupported changes are refused before changing haproxy.
+	if !reflect.DeepEqual(oldConfig.Certificates, newConfig.Certificates) && !r.dynamicallyReplaceCertificates(backendKey, oldConfig, newConfig) {
 		return false
 	}
 
@@ -930,6 +945,96 @@ func (r *templateRouter) dynamicallyUpdateRoute(backendKey ServiceAliasConfigKey
 	}
 
 	return !failed
+}
+
+// dynamicallyReplaceCertificates attempts to apply, without a reload, changes in the content of the route
+// certificate, private key and CA chain. This covers certificate rotation of edge and reencrypt routes,
+// including external certificates. It is part of dynamicallyUpdateRoute(), which already checked that
+// fields not supported dynamically did not change.
+//
+// Certificates that would change the crt-list (cert_config.map), e.g. adding or removing a certificate,
+// or a certificate that starts or stops being shared with another route and so changes ALPN, are not
+// handled here and return false, as does any failure. Changing the reencrypt destination CA also returns
+// false: HAProxy, as of 3.2, doesn't apply CA file updates to servers without a client certificate.
+// Certificate files on disk are updated by the next writeConfig(), as any other change in the state.
+//
+// Note: the caller needs to acquire a lock [and release it].
+func (r *templateRouter) dynamicallyReplaceCertificates(backendKey ServiceAliasConfigKey, oldConfig, newConfig *ServiceAliasConfig) bool {
+	// The running haproxy might not reference the certificate files yet if a reload is pending, e.g. for
+	// a route added after the last reload. The pending reload applies the change anyway.
+	if !r.dynamicallyConfigured {
+		log.V(4).Info("router will reload due to certificate changes during a pending reload", "backendKey", backendKey)
+		return false
+	}
+
+	isReencrypt := oldConfig.TLSTermination == routev1.TLSTerminationReencrypt
+	if oldConfig.TLSTermination != routev1.TLSTerminationEdge && !isReencrypt {
+		log.Info("router will reload due to certificate changes on a route without TLS termination", "backendKey", backendKey)
+		return false
+	}
+
+	// Route certificate: <id>.pem, the private key followed by the certificate and the CA chain,
+	// referenced by the crt-list.
+	certKey := generateCertKey(oldConfig)
+	caCertKey := generateCACertKey(oldConfig)
+	oldCert, oldCertOK := oldConfig.Certificates[certKey]
+	newCert, newCertOK := newConfig.Certificates[certKey]
+	if !oldCertOK || !newCertOK || oldCert.ID != newCert.ID ||
+		len(oldCert.Contents) == 0 || len(newCert.Contents) == 0 || len(newCert.PrivateKey) == 0 {
+		log.Info("router will reload due to a certificate being added or removed", "backendKey", backendKey)
+		return false
+	}
+
+	// Destination CA: <id>.pem in the CA dir, referenced by the ca-file of the backend servers. Not
+	// supported, see the function doc.
+	destCertKey := generateDestCertKey(oldConfig)
+	if isReencrypt && oldConfig.Certificates[destCertKey] != newConfig.Certificates[destCertKey] {
+		log.Info("router will reload due to destination CA certificate changes", "backendKey", backendKey)
+		return false
+	}
+
+	// Certificates changed, but none that haproxy uses, e.g. a destination CA on an edge route. This is
+	// not expected, so it is conservatively applied by a reload.
+	newCACert, newCACertOK := newConfig.Certificates[caCertKey]
+	certChanged := oldCert != newCert || oldConfig.Certificates[caCertKey] != newCACert
+	if !certChanged {
+		log.Info("router will reload due to certificate changes not handled dynamically", "backendKey", backendKey)
+		return false
+	}
+
+	// The crt-list must not change, otherwise the new content is not enough, e.g. its SNI filter or
+	// ALPN changed.
+	disableHTTP2, _ := strconv.ParseBool(os.Getenv("ROUTER_DISABLE_HTTP2"))
+	before := generateHAProxyCertConfigMap(templateData{
+		WorkingDir:       r.dir,
+		State:            r.state,
+		DisableHTTP2:     disableHTTP2,
+		CertificateIndex: r.buildCertificateIndex(),
+	})
+	r.state[backendKey] = *newConfig // temporarily apply the new config
+	after := generateHAProxyCertConfigMap(templateData{
+		WorkingDir:       r.dir,
+		State:            r.state,
+		DisableHTTP2:     disableHTTP2,
+		CertificateIndex: r.buildCertificateIndex(),
+	})
+	r.state[backendKey] = *oldConfig // revert the change above
+	if !slices.Equal(before, after) {
+		log.Info("router will reload due to certificate changes that change the crt-list", "backendKey", backendKey)
+		return false
+	}
+
+	var caCert *Certificate
+	if newCACertOK {
+		caCert = &newCACert
+	}
+	certPath := filepath.Join(r.dir, certDir, newCert.ID+".pem")
+	if err := r.dynamicConfigManager.ReplaceCertificate(certPath, concatCertificatePEM(newCert, caCert)); err != nil {
+		log.Info("router will reload due to error replacing the route certificate", "backendKey", backendKey, "error", err)
+		return false
+	}
+
+	return true
 }
 
 // dynamicallyRemoveRoute attempts to dynamically remove a route.
@@ -1222,7 +1327,8 @@ func (r *templateRouter) AddRoute(route *routev1.Route) {
 		for key := range existingConfig.ServiceUnits {
 			r.removeServiceAliasAssociation(key, backendKey)
 		}
-		// TODO revisit this cleanup when adding dynamic update for certificates
+		// This only stages the removal of the certificate files, done on the next writeConfig(), which
+		// writes the files still in use before that.
 		r.cleanUpServiceAliasConfig(&existingConfig)
 	} else {
 		log.V(4).Info("adding route", "namespace", route.Namespace, "name", route.Name)

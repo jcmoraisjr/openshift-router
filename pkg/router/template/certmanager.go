@@ -77,24 +77,16 @@ func (cm *simpleCertificateManager) WriteCertificatesForConfig(config *ServiceAl
 			certObj, ok := config.Certificates[certKey]
 
 			if ok {
-				newLine := []byte("\n")
-
-				//initialize with key and append the newline and cert
-				buffer := bytes.NewBuffer([]byte(certObj.PrivateKey))
-				buffer.Write(newLine)
-				buffer.Write([]byte(certObj.Contents))
-
 				caCertKey := cm.cfg.caCertKeyFunc(config)
 				caCertObj, caOk := config.Certificates[caCertKey]
-
+				var caCert *Certificate
 				if caOk {
-					buffer.Write(newLine)
-					buffer.Write([]byte(caCertObj.Contents))
+					caCert = &caCertObj
 				}
 
 				certFile := certificateFile{certDir: cm.cfg.certDir, id: certObj.ID}
 				delete(cm.deletedCertificates, certFile.Tag())
-				if err := cm.w.WriteCertificate(cm.cfg.certDir, certObj.ID, buffer.Bytes()); err != nil {
+				if err := cm.w.WriteCertificate(cm.cfg.certDir, certObj.ID, concatCertificatePEM(certObj, caCert)); err != nil {
 					return err
 				}
 			}
@@ -114,6 +106,23 @@ func (cm *simpleCertificateManager) WriteCertificatesForConfig(config *ServiceAl
 		}
 	}
 	return nil
+}
+
+// concatCertificatePEM builds the content of the <id>.pem file used by edge and reencrypt routes:
+// the private key, followed by the certificate and, if present, the CA certificate.
+func concatCertificatePEM(cert Certificate, caCert *Certificate) []byte {
+	newLine := []byte("\n")
+
+	//initialize with key and append the newline and cert
+	buffer := bytes.NewBuffer([]byte(cert.PrivateKey))
+	buffer.Write(newLine)
+	buffer.Write([]byte(cert.Contents))
+
+	if caCert != nil {
+		buffer.Write(newLine)
+		buffer.Write([]byte(caCert.Contents))
+	}
+	return buffer.Bytes()
 }
 
 // DeleteCertificatesForConfig will delete all certificates for the ServiceAliasConfig

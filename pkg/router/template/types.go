@@ -224,6 +224,14 @@ type ConfigManager interface {
 	// RemoveRouteEndpoints removes a set of endpoints from a route.
 	RemoveRouteEndpoints(id ServiceAliasConfigKey, endpoints []Endpoint) error
 
+	// ReplaceCertificate atomically replaces the content of the certificate
+	// file at path: private key, certificate and intermediate CAs, in PEM
+	// format. The file must already be in use by the running proxy, e.g. in
+	// a crt-list; it is neither added nor removed. An error means the running
+	// proxy is unchanged, or its state is unknown, so the caller must fall
+	// back to a reload.
+	ReplaceCertificate(path string, pem []byte) error
+
 	// Notify notifies a configuration manager of a router event.
 	// Currently the only ones that are received are on reload* events,
 	// which indicate whether dynamic changes can be applied, and whether
